@@ -7,3 +7,6 @@ tmp/*
 *.gz
 *.fastq*
 CLAUDE.md
+notebooks/outputs/*
+*.h5ad
+__pycache__/

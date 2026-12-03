@@ -15,9 +15,37 @@ SAMPLES, = glob_wildcards(DATA_DIR + "{sample,[^/]+}.fastq.gz")
 NOVA_RUNS, NOVA_LIBS = glob_wildcards(RUN_DIR + "{run,nova[^/]*}/{lib,[^/]+}L001_R1_001.fastq.gz")
 SHORT_READS_R1 = sorted(expand(RUN_DIR + "{run}/{lib}L001_R1_001.fastq.gz", zip, run=NOVA_RUNS, lib=NOVA_LIBS))
 
+# NextSeq libraries made from the same nuclei as the nanopore reads (RUN_DIR/nextseq/<lib>_R{1,2}.fastq.gz).
+# Each is pseudoaligned to the isoform transcriptome separately, giving one cell x isoform matrix per library.
+NEXT_LIBS = ["010_13A"]
+
+# Wells in columns 9-12 of the round-1 plate each hold nuclei from two mice of different strains.
+# The strain of each nucleus is told apart with klue indexes (k-mers that differ between the two
+# genomes of a pair), one per strain pair, built by the lab. Pair names are "<strain 0>_<strain 1>",
+# in the order of the index's targets 0 and 1.
+KLUE_REF_DIR = os.path.join(config.get("klue_ref_dir", "/home/8cube/parse_pipeline/klue_ref/"), "")
+STRAIN_PAIRS = ["AJ_PWKJ", "B6J_NODJ", "129S1J_CASTJ", "WSBJ_NZOJ"]
+
 # Barcodes with fewer UMIs are dropped before transcript quantification, which runs per barcode
 # (most barcodes are near-empty). Override with --config min_umis=...
 MIN_UMIS = config.get("min_umis", 100)
+
+# Short-read cell calling and cell-type annotation (rule annotate_short_reads).
+# Cell types are transferred from the lab's annotated nuclei of REF_PLATE, one reference file per
+# tissue: LAB_REF_DIR/<reference name>_annotated.h5ad. TISSUES maps plate_metadata.tsv's tissue
+# names to those reference names (and, lower-cased, to the output file names).
+LAB_REF_DIR = os.path.join(config.get("lab_ref_dir", "/home/8cube/parse_pipeline/IGVF_analysis/annotated_tissues/"), "")
+REF_PLATE = "igvf_010"
+TISSUES = {"Tissue 1": "Kidney", "Tissue 2": "Gastrocnemius"}
+LABEL_KEY = "subtype"           # reference obs column with the labels
+MAX_REF_PER_LABEL = 2000        # reference nuclei per label used to train CellTypist
+MIN_CELL_UMIS = 500             # cells: at least this many UMIs ...
+MIN_CELL_GENES = 250            # ... and genes
+MAX_MITO_FRACTION = 0.01        # fraction of UMIs from mitochondrial genes
+MAX_DOUBLET_SCORE = 0.3         # Scrublet doublet score
+MAX_EMPTY_UMIS = 100            # barcodes with 1 to MAX_EMPTY_UMIS - 1 UMIs give CellSweep the ambient RNA
+CELLSWEEP_MAX_ITER = 1000
+MAX_CONTAMINATION = 0.2         # cells with a larger fraction of ambient RNA are dropped
 
 # Directories
 CONFIG_DIR = os.path.join(workflow.basedir, "configs")
@@ -27,6 +55,10 @@ STAR_DIR = "results/star"
 FLAIR_DIR = "results/flair"
 KALLISTO_DIR = "results/kallisto"
 SQANTI3_DIR = "results/sqanti3"
+SHORT_READ_DIR = "results/kallisto_short"
+STRAIN_DIR = "results/strain_counts"
+GENE_COUNT_DIR = "results/kallisto_genes"
+ANNOTATION_DIR = "results/short_read_annotation"
 
 # C57BL/6 T2T genome (T2T_mhaESC_v1.5: chr1-19, X, Y, MT). NCBI has no annotation for it,
 # so GENCODE is lifted over from GRCm39.
@@ -50,7 +82,12 @@ wildcard_constraints:
 
 rule all:
     input:
-        expand(f"{KALLISTO_DIR}/{{sample}}", sample=SAMPLES)
+        f"{RESOURCES_DIR}/genome/gene_names.tsv",
+        expand(f"{KALLISTO_DIR}/{{sample}}", sample=SAMPLES),
+        expand(f"{SHORT_READ_DIR}/{{lib}}", lib=NEXT_LIBS),
+        expand(f"{STRAIN_DIR}/{{lib}}/{{pair}}", lib=NEXT_LIBS, pair=STRAIN_PAIRS),
+        expand(f"{GENE_COUNT_DIR}/{{lib}}", lib=NEXT_LIBS),
+        expand(f"{ANNOTATION_DIR}/{{lib}}/qc", lib=NEXT_LIBS)
 
 #---------- Get Genome Reference ----------#
 
@@ -139,6 +176,19 @@ rule fix_cds_phases:
         "logs/fix_cds_phases.out"
     script:
         "scripts/fix_cds_phases.py"
+
+# Gene ID -> gene name table from the annotation, for naming genes in the count matrices
+rule gene_names:
+    input: ANNOTATION_GTF
+    output: f"{RESOURCES_DIR}/genome/gene_names.tsv"
+    shell:
+        r"""
+        awk -F'\t' 'BEGIN {{ print "gene_id\tgene_name" }}
+             $3 == "gene" && match($9, /gene_id "[^"]+"/) {{
+                 id = substr($9, RSTART + 9, RLENGTH - 10)
+                 if (match($9, /gene_name "[^"]+"/)) print id "\t" substr($9, RSTART + 11, RLENGTH - 12)
+             }}' {input} > {output}
+        """
 
 #---------- Process Nanopore Data ----------#
 
@@ -395,18 +445,24 @@ rule build_transcriptome:
 rule unique_isoform_ids:
     # FLAIR's GTF can reuse a read-named transcript_id in different genes, but SQANTI3 and kb ref
     # need unique IDs. Rename every transcript to FLAIR's own unique "{transcript}_{gene}" name,
-    # as used in flair.isoforms.{bed,fa} and the FLAIR counts.
-    input: f"{FLAIR_DIR}/flair.isoforms.gtf"
+    # as used in flair.isoforms.{bed,fa} and the FLAIR counts. FLAIR also drops gene names, so add
+    # the annotation's gene_name to isoforms of known genes (novel loci have none).
+    input:
+        gtf=f"{FLAIR_DIR}/flair.isoforms.gtf",
+        gene_names=f"{RESOURCES_DIR}/genome/gene_names.tsv"
     output: f"{FLAIR_DIR}/flair.isoforms.unique_ids.gtf"
     shell:
         r"""
         awk 'BEGIN {{ FS = OFS = "\t" }}
+             FILENAME == ARGV[1] {{ if (FNR > 1) name[$1] = $2; next }}
              match($9, /gene_id "[^"]+"/) {{
                  gene = substr($9, RSTART + 9, RLENGTH - 10)
                  if (match($9, /transcript_id "[^"]+"/))
                      $9 = substr($9, 1, RSTART + RLENGTH - 2) "_" gene substr($9, RSTART + RLENGTH - 1)
+                 if ((gene in name) && $9 !~ /gene_name "/)
+                     $9 = $9 " gene_name \"" name[gene] "\";"
              }}
-             {{ print }}' {input} > {output}
+             {{ print }}' {input.gene_names} {input.gtf} > {output}
         """
 
 #---------- Transcriptome QC and Filtering ----------#
@@ -549,7 +605,7 @@ rule kallisto_count:
     params:
         min_umis=MIN_UMIS,
         filter_script=f"{workflow.basedir}/scripts/filter_barcodes.py"
-    threads: 16
+    threads: 32
     resources:
         mem_mb=16000
     log:
@@ -581,3 +637,183 @@ rule kallisto_count:
             -f {output.dir}/flens.txt -g {input.t2g} -o {output.dir}/quant \
             "$filtered.mtx" >> {log} 2>&1
         """
+
+#---------- Short-read Isoform Quantification ----------#
+
+rule kallisto_index_short:
+    input:
+        genome=GENOME,
+        gtf=f"{SQANTI3_DIR}/flair_rescued.gtf"
+    output:
+        index=f"{SHORT_READ_DIR}/index.idx",
+        t2g=f"{SHORT_READ_DIR}/t2g.txt",
+        fasta=temp(f"{SHORT_READ_DIR}/fasta.fa")
+    threads: 32
+    resources:
+        mem_mb=32000
+    log:
+        "logs/kallisto_index_short.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        kb ref -i {output.index} -g {output.t2g} -f1 {output.fasta} -t {threads} \
+            {input.genome} {input.gtf} > {log} 2>&1
+        """
+
+rule kallisto_count_short:
+    input:
+        index=f"{SHORT_READ_DIR}/index.idx",
+        t2g=f"{SHORT_READ_DIR}/t2g.txt",
+        onlist=f"{CONFIG_DIR}/onlists/splitseq_onlist.txt",
+        replace=f"{CONFIG_DIR}/onlists/splitseq_replace.txt",
+        r1=f"{RUN_DIR}nextseq/{{lib}}_R1.fastq.gz",
+        r2=f"{RUN_DIR}nextseq/{{lib}}_R2.fastq.gz"
+    output:
+        dir=directory(f"{SHORT_READ_DIR}/{{lib}}")
+    params:
+        unique_script=f"{workflow.basedir}/scripts/unique_ec_counts.py"
+    threads: 32
+    resources:
+        mem_mb=32000
+    log:
+        "logs/kallisto_count_short_{lib}.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        # R1 = cDNA (sense strand), R2 = UMI and barcodes. counts_unfiltered_modified/ holds the
+        # counts after merging oligo-dT and random-hexamer BC1 of the same well.
+        kb count -x SPLIT-SEQ --strand forward --tcc -w {input.onlist} -r {input.replace} \
+            -i {input.index} -g {input.t2g} -o {output.dir} --h5ad -t {threads} \
+            {input.r1} {input.r2} > {log} 2>&1
+
+        # Isoform counts from equivalence classes that contain a single isoform (no EM): most
+        # short reads are compatible with several isoforms, and per-cell UMI counts are too sparse
+        # to resolve them reliably. All barcodes are kept; cells are defined downstream.
+        tcc={output.dir}/counts_unfiltered_modified/cells_x_tcc
+        python {params.unique_script} "$tcc.mtx" "$tcc.ec.txt" "$tcc.barcodes.txt" \
+            {output.dir}/transcripts.txt {output.dir}/isoforms >> {log} 2>&1
+        """
+
+#---------- Short-read Gene Counts ----------#
+
+rule kallisto_index_nac:
+    input:
+        genome=GENOME,
+        gtf=ANNOTATION_GTF
+    output:
+        index=f"{RESOURCES_DIR}/kallisto_nac/index.idx",
+        t2g=f"{RESOURCES_DIR}/kallisto_nac/t2g.txt",
+        c1=f"{RESOURCES_DIR}/kallisto_nac/cdna_t2c.txt",
+        c2=f"{RESOURCES_DIR}/kallisto_nac/nascent_t2c.txt",
+        f1=temp(f"{RESOURCES_DIR}/kallisto_nac/cdna.fa"),
+        f2=temp(f"{RESOURCES_DIR}/kallisto_nac/nascent.fa")
+    threads: 32
+    resources:
+        mem_mb=64000
+    log:
+        "logs/kallisto_index_nac.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        # Index of mature (spliced) and nascent (unspliced) transcripts of the annotated genes,
+        # so reads from introns are counted too: most of a nucleus's RNA is still being processed.
+        kb ref --workflow=nac -i {output.index} -g {output.t2g} \
+            -c1 {output.c1} -c2 {output.c2} -f1 {output.f1} -f2 {output.f2} -t {threads} \
+            {input.genome} {input.gtf} > {log} 2>&1
+        """
+
+rule kallisto_count_genes:
+    input:
+        index=f"{RESOURCES_DIR}/kallisto_nac/index.idx",
+        t2g=f"{RESOURCES_DIR}/kallisto_nac/t2g.txt",
+        c1=f"{RESOURCES_DIR}/kallisto_nac/cdna_t2c.txt",
+        c2=f"{RESOURCES_DIR}/kallisto_nac/nascent_t2c.txt",
+        onlist=f"{CONFIG_DIR}/onlists/splitseq_onlist.txt",
+        replace=f"{CONFIG_DIR}/onlists/splitseq_replace.txt",
+        r1=f"{RUN_DIR}nextseq/{{lib}}_R1.fastq.gz",
+        r2=f"{RUN_DIR}nextseq/{{lib}}_R2.fastq.gz"
+    output:
+        dir=directory(f"{GENE_COUNT_DIR}/{{lib}}")
+    threads: 32
+    resources:
+        mem_mb=64000
+    log:
+        "logs/kallisto_count_genes_{lib}.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        # Cell x gene counts for clustering and cell QC (same settings as the lab's 8-cube matrices).
+        # --sum=total adds mature, nascent and ambiguous counts into one matrix:
+        # counts_unfiltered_modified/cells_x_genes.total.mtx (also adata.h5ad); all barcodes kept.
+        kb count --workflow=nac --sum=total --gene-names -x SPLIT-SEQ --strand forward \
+            -w {input.onlist} -r {input.replace} \
+            -i {input.index} -g {input.t2g} -c1 {input.c1} -c2 {input.c2} \
+            -o {output.dir} --h5ad -t {threads} {input.r1} {input.r2} > {log} 2>&1
+        """
+
+#---------- Strain Counts for Multiplexed Wells ----------#
+
+rule strain_counts:
+    input:
+        index=f"{KLUE_REF_DIR}{{pair}}.idx",
+        onlist=f"{CONFIG_DIR}/onlists/splitseq_onlist.txt",
+        replace=f"{CONFIG_DIR}/onlists/splitseq_replace.txt",
+        r1=f"{RUN_DIR}nextseq/{{lib}}_R1.fastq.gz",
+        r2=f"{RUN_DIR}nextseq/{{lib}}_R2.fastq.gz"
+    output:
+        dir=directory(f"{STRAIN_DIR}/{{lib}}/{{pair}}")
+    params:
+        strains=lambda wildcards: wildcards.pair.split("_")
+    threads: 32
+    resources:
+        mem_mb=16000
+    log:
+        "logs/strain_counts_{lib}_{pair}.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        # Counts per barcode of UMIs carrying k-mers specific to each strain of the pair
+        # (counts_unfiltered_modified/cells_x_genes.*, genes = the two strains). Every library is
+        # counted against every pair; only the pair whose mice are in a cell's well is meaningful.
+        mkdir -p {output.dir}
+        s0={params.strains[0]}; s1={params.strains[1]}
+        printf '0\\t%s\\t%s\\n1\\t%s\\t%s\\n' $s0 $s0 $s1 $s1 > {output.dir}/t2g.txt
+        kb count -x SPLIT-SEQ --strand forward -w {input.onlist} -r {input.replace} \
+            -i {input.index} -g {output.dir}/t2g.txt -o {output.dir} --h5ad -t {threads} \
+            {input.r1} {input.r2} > {log} 2>&1
+        """
+
+#---------- Short-read Cell Calling and Annotation ----------#
+
+rule annotate_short_reads:
+    input:
+        counts=f"{GENE_COUNT_DIR}/{{lib}}",
+        strains=expand(f"{STRAIN_DIR}/{{{{lib}}}}/{{pair}}", pair=STRAIN_PAIRS),
+        plate=f"{CONFIG_DIR}/plate_metadata.tsv",
+        references=expand(f"{LAB_REF_DIR}{{name}}_annotated.h5ad", name=TISSUES.values())
+    output:
+        # one h5ad per tissue (X = ambient-removed counts, layers["raw"] = original counts),
+        # and the QC figures/tables behind the thresholds
+        h5ads=expand(f"{ANNOTATION_DIR}/{{{{lib}}}}/{{tissue}}.h5ad", tissue=[t.lower() for t in TISSUES.values()]),
+        qc=directory(f"{ANNOTATION_DIR}/{{lib}}/qc")
+    params:
+        strain_pairs=STRAIN_PAIRS,
+        tissues=TISSUES,
+        ref_plate=REF_PLATE,
+        label_key=LABEL_KEY,
+        max_ref_per_label=MAX_REF_PER_LABEL,
+        min_cell_umis=MIN_CELL_UMIS,
+        min_cell_genes=MIN_CELL_GENES,
+        max_mito_fraction=MAX_MITO_FRACTION,
+        max_doublet_score=MAX_DOUBLET_SCORE,
+        max_empty_umis=MAX_EMPTY_UMIS,
+        cellsweep_max_iter=CELLSWEEP_MAX_ITER,
+        max_contamination=MAX_CONTAMINATION
+    threads: 32
+    resources:
+        mem_mb=64000
+    log:
+        "logs/annotate_short_reads_{lib}.out"
+    conda: "envs/annotate.yaml"
+    script:
+        "scripts/annotate_short_reads.py"

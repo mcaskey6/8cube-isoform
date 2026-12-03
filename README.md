@@ -27,6 +27,19 @@ The barcode extraction steps follow the lr-kallisto example notebook in [pachter
 4. **Transcriptome:** aligns the oligo-dT nanopore cDNA to the genome and builds isoforms with FLAIR 3, using the STAR junctions and the lifted-over annotation.
 5. **Isoform QC and filtering:** [SQANTI3](https://github.com/ConesaLab/SQANTI3) classifies each FLAIR isoform against the annotation (full or incomplete match, novel combination of known splice sites, novel splice sites, intronic, intergenic, ...) and checks it for short-read junction support, internal priming and reverse-transcription artifacts. Its rules filter removes likely artifacts, and its rescue step adds back reference transcripts for genes whose isoforms were all filtered out, so their reads still have a target during quantification.
 6. **Quantification:** builds a k=63 kallisto index from the filtered, rescued isoforms and pseudoaligns each sample's reads with lr-kallisto (`kb count --long`). Barcodes with fewer than 100 UMIs (configurable) are dropped, and the rest are quantified per transcript (`kallisto quant-tcc`), giving a cell × isoform count matrix.
+7. **Short-read isoform quantification:** following [Booeshaghi *et al.*, *Nature* (2021)](https://doi.org/10.1038/s41586-021-03969-3), the short reads of the NextSeq library made from the same nuclei as the nanopore library (`010_13A`, set in `NEXT_LIBS`) are pseudoaligned to the same isoform transcriptome (`kb count -x SPLIT-SEQ --tcc`), so the long- and short-read matrices can be joined on cell barcode. Short reads are usually compatible with several isoforms, so isoform counts come only from equivalence classes that contain a single isoform; reads compatible with several isoforms aren't assigned.
+8. **Short-read gene counts:** for clustering and cell QC, the same NextSeq reads are also counted per gene against the lifted-over GENCODE annotation, including unspliced (intronic) reads, which make up much of the RNA in nuclei (`kb count --workflow=nac --sum=total`, the settings of the lab's 8-cube gene matrices).
+9. **Strain counts for multiplexed wells:** each round-1 well in columns 9–12 holds nuclei from two mice of different strains. The same NextSeq reads are pseudoaligned against [klue](https://github.com/pachterlab/klue) indexes of k-mers that differ between the two strains of a pair (one index per strain pair, built by the lab). This gives, per cell barcode, the number of UMIs specific to each strain. The output is counts only: strains aren't assigned to cells. Use the matrix for the pair that is in the cell's well.
+10. **Short-read cell calling and annotation:** from the gene counts of step 8, cells are called per library:
+    - Cells need enough UMIs and genes, a low mitochondrial fraction and a low [Scrublet](https://github.com/swolock/scrublet) doublet score.
+    - Nuclei in multiplexed wells get a strain from the step-9 counts, using a two-component Gaussian mixture per strain pair, as in the lab's 8-cube pipeline.
+    - Cell types are transferred from the lab's annotated 8-cube nuclei of the same plate: a [CellTypist](https://github.com/Teichlab/celltypist) model per tissue, with both datasets normalized with [scclr](https://github.com/cleartools/scclr)'s PFlog.
+    - Ambient RNA is removed with [CellSweep](https://github.com/pachterlab/cellsweep), using near-empty barcodes from the same tissue's wells, and cells that were mostly ambient RNA are dropped.
+    - Labels are then transferred again on the cleaned counts.
+
+    The output is one h5ad per tissue with the cleaned counts, the original counts, and the labels before and after cleaning. The QC plots and tables used to choose the thresholds are saved next to them. All thresholds are constants at the top of the Snakefile.
+
+All cell barcodes in the workflow's outputs are the round-3, round-2 and round-1 barcodes concatenated (BC3 BC2 BC1, 8 bp each). The last 8 bases identify the round-1 well, and therefore the mouse(s), tissue and strain(s): `workflow/configs/plate_metadata.tsv` gives, for each round-1 barcode, its well, tissue (`Tissue 1` for the single-mouse wells in columns 1–8, `Tissue 2` for the multiplexed wells in columns 9–12, so the table applies to any 8-cube plate), genotype (the strain pair, e.g. `B6J_NODJ`, for multiplexed wells), sex and replicate.
 
 ## Repository layout
 
@@ -36,25 +49,39 @@ The barcode extraction steps follow the lr-kallisto example notebook in [pachter
 ├── workflow/
 │   ├── Snakefile
 │   ├── envs/                 # one conda environment per tool, used per rule
-│   ├── scripts/              # helper scripts (CDS phase fix, barcode UMI filter)
+│   ├── scripts/              # helper scripts (CDS phase fix, barcode UMI filter, short-read annotation)
 │   └── configs/
 │       ├── nanopore-seqspec.yaml   # read structure of the nanopore libraries
 │       ├── config-correct.txt      # splitcode barcode correction
 │       ├── config-mergeRT.txt      # splitcode oligo-dT/random-hexamer merge
 │       ├── config-RT-polyT.txt     # splitcode selection of oligo-dT-primed reads
-│       └── onlists/                # Parse barcode onlists
-├── resources/                # created by the workflow: genome, annotation, STAR index,
-│                             #   SQANTI3 QC of the annotation
+│       ├── plate_metadata.tsv      # round-1 barcode -> well, tissue, genotype, sex, replicate
+│       └── onlists/                # Parse barcode onlists, plus the per-round onlist and
+│                                   #   hexamer-to-oligo-dT replacement used by kb for short reads
+├── resources/                # created by the workflow: genome, annotation, gene-level kallisto
+│                             #   index (kallisto_nac/), gene ID -> name
+│                             #   table (genome/gene_names.tsv), STAR index, SQANTI3 QC of the annotation
 ├── results/                  # created by the workflow
 │   ├── splitcode/<sample>/   # corrected cDNA, UMI and barcode FASTQs (all reads and polyT)
 │   ├── star/                 # SJ.out.tab and STAR logs
 │   ├── flair/                # aligned BAM and flair.isoforms.{gtf,bed,fa}
 │   ├── sqanti3/              # isoform classification, QC/filter reports, filtered
 │   │                         #   and rescued GTFs
-│   └── kallisto/             # index and, per sample, count matrices:
-│                             #   counts_unfiltered/  all barcodes (equivalence classes)
-│                             #   counts_filtered/    barcodes above the UMI cutoff
-│                             #   quant/              cell x isoform matrix (matrix.abundance.mtx)
+│   ├── kallisto/             # long reads: index and, per sample, count matrices:
+│   │                         #   counts_unfiltered/  all barcodes (equivalence classes)
+│   │                         #   counts_filtered/    barcodes above the UMI cutoff
+│   │                         #   quant/              cell x isoform matrix (matrix.abundance.mtx)
+│   ├── kallisto_short/       # short reads: k=31 index and, per NextSeq library:
+│   │                         #   counts_unfiltered_modified/  all barcodes (equivalence classes)
+│   │                         #   isoforms/  barcode x isoform matrix from single-isoform
+│   │                         #              equivalence classes (all barcodes, no UMI cutoff)
+│   ├── kallisto_genes/<lib>/ # short reads: barcode x gene counts (all barcodes), spliced +
+│   │                         #   unspliced: counts_unfiltered_modified/cells_x_genes.total.mtx
+│   ├── strain_counts/        # per NextSeq library and strain pair (<lib>/<pair>/): barcode x
+│   │                         #   strain UMI counts (counts_unfiltered_modified/cells_x_genes.*)
+│   └── short_read_annotation/<lib>/  # <tissue>.h5ad: called cells, cleaned counts, strain and
+│                                     #   cell-type labels; qc/: knee, Scrublet, QC violin,
+│                                     #   contamination and alluvial plots, label proportions
 ├── logs/                     # one log per rule
 └── test/                     # small test dataset and launcher (not tracked)
 ```
@@ -66,9 +93,12 @@ The barcode extraction steps follow the lr-kallisto example notebook in [pachter
 Create the Snakemake environment once. Each rule's tools are installed automatically from `workflow/envs/`.
 
 ```bash
+conda config --set channel_priority strict   # recommended by bioconda and Snakemake
 conda env create -f environment.yaml
 conda activate 8cube-isoform
 ```
+
+Strict channel priority makes conda take each package from the first channel that has it (conda-forge, then bioconda), instead of mixing builds from both, which can produce environments that fail or solve differently on another machine. It changes your global conda configuration (`~/.condarc`).
 
 ### Inputs
 
@@ -77,7 +107,9 @@ The input location is set at the top of `workflow/Snakefile` (`RUN_DIR`), or at 
 ```
 <run_dir>/
 ├── nanopore/*.fastq.gz                 # one sample per file
-└── nova*/<lib>L001_R1_001.fastq.gz     # Illumina R1 (cDNA) reads used for junctions
+├── nova*/<lib>L001_R1_001.fastq.gz     # Illumina R1 (cDNA) reads used for junctions
+└── nextseq/<lib>_R{1,2}.fastq.gz       # Illumina reads of the nanopore library's nuclei, quantified
+                                        #   per cell (only the libraries in NEXT_LIBS are used)
 ```
 
 Only lane 1 of the short reads is used, to keep the STAR runtime manageable.
@@ -94,7 +126,9 @@ Useful options:
 - `-n` shows the planned jobs without running anything.
 - `--cores N` and `--resources mem_mb=N` override the profile's CPU and memory limits.
 - `--config run_dir=/path/to/igvf_0XX` points the workflow at a different experiment.
-- `--config min_umis=N` sets the UMI cutoff for barcodes kept for isoform quantification (default 100).
+- `--config klue_ref_dir=/path/` points to the strain-pair klue indexes (`<pair>.idx`; default the lab's `/home/8cube/parse_pipeline/klue_ref/`).
+- `--config lab_ref_dir=/path/` points to the annotated reference nuclei used for cell-type labels (`<Tissue>_annotated.h5ad`; default the lab's `annotated_tissues/`).
+- `--config min_umis=N` sets the UMI cutoff for barcodes kept for long-read isoform quantification (default 100).
 - `--rerun-incomplete` resumes cleanly after an interruption.
 
 The full run takes a long time (about a day for one experiment; the reference steps alone take several hours the first time), so run it inside `tmux` or `screen` when working over SSH.

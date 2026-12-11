@@ -19,6 +19,13 @@ SHORT_READS_R1 = sorted(expand(RUN_DIR + "{run}/{lib}L001_R1_001.fastq.gz", zip,
 # Each is pseudoaligned to the isoform transcriptome separately, giving one cell x isoform matrix per library.
 NEXT_LIBS = ["010_13A"]
 
+# NovaSeq sublibraries (RUN_DIR/nova*/<sublibrary>_S<n>_L<lane>_R{1,2}_001.fastq.gz), from other nuclei
+# of the same mice and wells. The nova* runs resequence the same libraries, so each sublibrary is
+# counted once from all of its runs and lanes, giving one cell x isoform matrix per sublibrary.
+NOVA_FASTQ_RUNS, NOVA_FASTQ_LIBS, NOVA_FASTQ_LANES = glob_wildcards(
+    RUN_DIR + "{run,nova[^/]*}/{lib,Sublibrary_[0-9]+}_{lane,S[0-9]+_L[0-9]+}_R1_001.fastq.gz")
+NOVA_SUBLIBS = sorted(set(NOVA_FASTQ_LIBS), key=lambda lib: int(lib.split("_")[1]))
+
 # Wells in columns 9-12 of the round-1 plate each hold nuclei from two mice of different strains.
 # The strain of each nucleus is told apart with klue indexes (k-mers that differ between the two
 # genomes of a pair), one per strain pair, built by the lab. Pair names are "<strain 0>_<strain 1>",
@@ -55,10 +62,12 @@ STAR_DIR = "results/star"
 FLAIR_DIR = "results/flair"
 KALLISTO_DIR = "results/kallisto"
 SQANTI3_DIR = "results/sqanti3"
+LR_KALLISTO_DIR = "results/lr_kallisto"
 SHORT_READ_DIR = "results/kallisto_short"
 STRAIN_DIR = "results/strain_counts"
 GENE_COUNT_DIR = "results/kallisto_genes"
 ANNOTATION_DIR = "results/short_read_annotation"
+ISOFORM_ANNOTATION_DIR = "results/isoform_annotated"
 
 # C57BL/6 T2T genome (T2T_mhaESC_v1.5: chr1-19, X, Y, MT). NCBI has no annotation for it,
 # so GENCODE is lifted over from GRCm39.
@@ -73,6 +82,11 @@ GENCODE_GTF = f"{RESOURCES_DIR}/gencode/gencode.v{GENCODE_RELEASE}.primary_assem
 ANNOTATION_GTF = f"{RESOURCES_DIR}/genome/t2t_liftoff.phased.gtf"
 LIFTOFF_GTF = f"{RESOURCES_DIR}/genome/t2t_liftoff.gtf"
 
+# Development version of lr-kallisto (kallisto's lr-kallisto_update branch), built from source at
+# this commit. Long reads are quantified with it alongside the released version (results/lr_kallisto/).
+LR_KALLISTO_COMMIT = "5b0ed3cc0784179c01cbd27a34cdc9f677a3a8dc"
+LR_KALLISTO = f"{RESOURCES_DIR}/lr_kallisto_{LR_KALLISTO_COMMIT[:7]}/kallisto"
+
 # General parameters for splitcode filtering
 SEQUENCES = ["cDNA", "umi", "barcode"]
 DIRECTIONS = ["f", "rc"]
@@ -84,10 +98,12 @@ rule all:
     input:
         f"{RESOURCES_DIR}/genome/gene_names.tsv",
         expand(f"{KALLISTO_DIR}/{{sample}}", sample=SAMPLES),
-        expand(f"{SHORT_READ_DIR}/{{lib}}", lib=NEXT_LIBS),
+        expand(f"{LR_KALLISTO_DIR}/{{sample}}", sample=SAMPLES),
+        expand(f"{SHORT_READ_DIR}/{{lib}}", lib=NEXT_LIBS + NOVA_SUBLIBS),
         expand(f"{STRAIN_DIR}/{{lib}}/{{pair}}", lib=NEXT_LIBS, pair=STRAIN_PAIRS),
         expand(f"{GENE_COUNT_DIR}/{{lib}}", lib=NEXT_LIBS),
-        expand(f"{ANNOTATION_DIR}/{{lib}}/qc", lib=NEXT_LIBS)
+        expand(f"{ANNOTATION_DIR}/{{lib}}/qc", lib=NEXT_LIBS),
+        expand(f"{ISOFORM_ANNOTATION_DIR}/{{tissue}}.h5ad", tissue=[t.lower() for t in TISSUES.values()])
 
 #---------- Get Genome Reference ----------#
 
@@ -638,6 +654,93 @@ rule kallisto_count:
             "$filtered.mtx" >> {log} 2>&1
         """
 
+#---------- lr-kallisto Quantification (development version) ----------#
+
+rule build_lr_kallisto:
+    output: LR_KALLISTO
+    params:
+        url=f"https://github.com/pachterlab/kallisto/archive/{LR_KALLISTO_COMMIT}.tar.gz"
+    threads: 16
+    log:
+        "logs/build_lr_kallisto.out"
+    conda: "envs/lr_kallisto_build.yaml"
+    shell:
+        """
+        # MAX_KMER_SIZE=64 allows the k=63 index; AVX2 is turned off so the binary also runs on
+        # CPUs without it
+        src=$(mktemp -d)
+        trap 'rm -rf "$src"' EXIT
+        (curl -sSfL {params.url} | tar xz -C "$src" --strip-components=1 &&
+         cmake -S "$src" -B "$src/build" -DMAX_KMER_SIZE=64 -DENABLE_AVX2=OFF -DCMAKE_BUILD_TYPE=Release &&
+         make -C "$src/build" -j {threads} &&
+         cp "$src/build/src/kallisto" {output} &&
+         {output} version) > {log} 2>&1
+        """
+
+rule lr_kallisto_index:
+    input:
+        kallisto=LR_KALLISTO,
+        genome=GENOME,
+        gtf=f"{SQANTI3_DIR}/flair_rescued.gtf"
+    output:
+        index=f"{LR_KALLISTO_DIR}/index.idx",
+        t2g=f"{LR_KALLISTO_DIR}/t2g.txt",
+        fasta=temp(f"{LR_KALLISTO_DIR}/fasta.fa")
+    threads: 32
+    resources:
+        mem_mb=32000
+    log:
+        "logs/lr_kallisto_index.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        kb ref --kallisto {input.kallisto} -k 63 -i {output.index} -g {output.t2g} -f1 {output.fasta} \
+            -t {threads} {input.genome} {input.gtf} > {log} 2>&1
+        """
+
+rule lr_kallisto_count:
+    # Same steps as kallisto_count, with the development version of kallisto
+    input:
+        kallisto=LR_KALLISTO,
+        index=f"{LR_KALLISTO_DIR}/index.idx",
+        t2g=f"{LR_KALLISTO_DIR}/t2g.txt",
+        barcode_fastq = f"{SPLITCODE_DIR}/{{sample}}/barcode_merged.fastq.gz",
+        cdna_fastq = f"{SPLITCODE_DIR}/{{sample}}/cDNA_corrected.fastq.gz",
+        umi_fastq = f"{SPLITCODE_DIR}/{{sample}}/umi_corrected.fastq.gz"
+    output:
+        dir=directory(f"{LR_KALLISTO_DIR}/{{sample}}")
+    params:
+        min_umis=MIN_UMIS,
+        filter_script=f"{workflow.basedir}/scripts/filter_barcodes.py"
+    threads: 32
+    resources:
+        mem_mb=16000
+    log:
+        "logs/lr_kallisto_count_{sample}.out"
+    conda: "envs/kb_python.yaml"
+    shell:
+        """
+        kb count --kallisto {input.kallisto} -k 63 --long --platform ONT --threshold 0.8 \
+            -x '2,0,24:1,0,10:0,0,0' -w NONE --tcc \
+            -i {input.index} -g {input.t2g} -o {output.dir} --h5ad -t {threads} \
+            {input.cdna_fastq} {input.umi_fastq} {input.barcode_fastq} \
+            > {log} 2>&1
+
+        # Drop near-empty barcodes before the per-barcode quantification
+        unfiltered={output.dir}/counts_unfiltered/cells_x_tcc
+        filtered={output.dir}/counts_filtered/cells_x_tcc
+        mkdir -p {output.dir}/counts_filtered
+        python {params.filter_script} {params.min_umis} "$unfiltered.mtx" "$unfiltered.barcodes.txt" \
+            "$filtered.mtx" "$filtered.barcodes.txt" >> {log} 2>&1
+        cp "$unfiltered.ec.txt" "$filtered.ec.txt"
+
+        # Cell x transcript abundances: quant/matrix.abundance.mtx (rows = counts_filtered barcodes)
+        {input.kallisto} quant-tcc --long -P ONT -t {threads} \
+            -i {output.dir}/index.saved -e "$filtered.ec.txt" \
+            -f {output.dir}/flens.txt -g {input.t2g} -o {output.dir}/quant \
+            "$filtered.mtx" >> {log} 2>&1
+        """
+
 #---------- Short-read Isoform Quantification ----------#
 
 rule kallisto_index_short:
@@ -660,16 +763,27 @@ rule kallisto_index_short:
             {input.genome} {input.gtf} > {log} 2>&1
         """
 
+def short_read_fastqs(wildcards):
+    """R1/R2 FASTQ pairs of a NextSeq library or NovaSeq sublibrary, in the order kb count takes them
+    (R1 R2 of the first pair, then of the next, ...)."""
+    if wildcards.lib in NEXT_LIBS:
+        return [f"{RUN_DIR}nextseq/{wildcards.lib}_R{read}.fastq.gz" for read in (1, 2)]
+    return [f"{RUN_DIR}{run}/{lib}_{lane}_R{read}_001.fastq.gz"
+            for run, lib, lane in sorted(zip(NOVA_FASTQ_RUNS, NOVA_FASTQ_LIBS, NOVA_FASTQ_LANES))
+            if lib == wildcards.lib
+            for read in (1, 2)]
+
 rule kallisto_count_short:
     input:
         index=f"{SHORT_READ_DIR}/index.idx",
         t2g=f"{SHORT_READ_DIR}/t2g.txt",
         onlist=f"{CONFIG_DIR}/onlists/splitseq_onlist.txt",
         replace=f"{CONFIG_DIR}/onlists/splitseq_replace.txt",
-        r1=f"{RUN_DIR}nextseq/{{lib}}_R1.fastq.gz",
-        r2=f"{RUN_DIR}nextseq/{{lib}}_R2.fastq.gz"
+        fastqs=short_read_fastqs
     output:
         dir=directory(f"{SHORT_READ_DIR}/{{lib}}")
+    wildcard_constraints:
+        lib="|".join(NEXT_LIBS + NOVA_SUBLIBS)
     params:
         unique_script=f"{workflow.basedir}/scripts/unique_ec_counts.py"
     threads: 32
@@ -680,11 +794,12 @@ rule kallisto_count_short:
     conda: "envs/kb_python.yaml"
     shell:
         """
-        # R1 = cDNA (sense strand), R2 = UMI and barcodes. counts_unfiltered_modified/ holds the
-        # counts after merging oligo-dT and random-hexamer BC1 of the same well.
+        # R1 = cDNA (sense strand), R2 = UMI and barcodes; several pairs (runs, lanes) of the same
+        # library are counted together. counts_unfiltered_modified/ holds the counts after merging
+        # oligo-dT and random-hexamer BC1 of the same well.
         kb count -x SPLIT-SEQ --strand forward --tcc -w {input.onlist} -r {input.replace} \
             -i {input.index} -g {input.t2g} -o {output.dir} --h5ad -t {threads} \
-            {input.r1} {input.r2} > {log} 2>&1
+            {input.fastqs} > {log} 2>&1
 
         # Isoform counts from equivalence classes that contain a single isoform (no EM): most
         # short reads are compatible with several isoforms, and per-cell UMI counts are too sparse
@@ -817,3 +932,49 @@ rule annotate_short_reads:
     conda: "envs/annotate.yaml"
     script:
         "scripts/annotate_short_reads.py"
+
+#---------- Annotated NovaSeq Isoform Matrices ----------#
+
+# The lab's annotated nuclei of each NovaSeq sublibrary (REF_PLATE, matched on subpool and
+# barcode), with the lab's cell annotations, joined across sublibraries into one file per tissue
+
+ISOFORM_TISSUES = [t.lower() for t in TISSUES.values()]
+
+rule annotate_isoforms:
+    input:
+        counts=f"{SHORT_READ_DIR}/{{lib}}",
+        t2g=f"{SHORT_READ_DIR}/t2g.txt",
+        gene_names=f"{RESOURCES_DIR}/genome/gene_names.tsv",
+        classification=f"{SQANTI3_DIR}/flair_RulesFilter_classification.txt",
+        references=expand(f"{LAB_REF_DIR}{{name}}_annotated.h5ad", name=TISSUES.values())
+    output:
+        # one file per tissue, in the order of TISSUES (as the reference files)
+        h5ads=temp(expand(f"{ISOFORM_ANNOTATION_DIR}/sublibraries/{{{{lib}}}}_{{tissue}}.h5ad",
+                          tissue=ISOFORM_TISSUES))
+    wildcard_constraints:
+        lib="|".join(NOVA_SUBLIBS)
+    params:
+        ref_plate=REF_PLATE
+    resources:
+        mem_mb=8000
+    log:
+        "logs/annotate_isoforms_{lib}.out"
+    conda: "envs/annotate.yaml"
+    script:
+        "scripts/annotate_isoforms.py"
+
+rule merge_isoform_tissue:
+    input:
+        expand(f"{ISOFORM_ANNOTATION_DIR}/sublibraries/{{lib}}_{{{{tissue}}}}.h5ad", lib=NOVA_SUBLIBS)
+    output:
+        # cells (all sublibraries) x isoforms; obs = the lab's annotations, var = gene and SQANTI3 class
+        f"{ISOFORM_ANNOTATION_DIR}/{{tissue}}.h5ad"
+    wildcard_constraints:
+        tissue="|".join(ISOFORM_TISSUES)
+    resources:
+        mem_mb=16000
+    log:
+        "logs/merge_isoform_tissue_{tissue}.out"
+    conda: "envs/annotate.yaml"
+    script:
+        "scripts/merge_isoform_tissue.py"

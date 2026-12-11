@@ -3,9 +3,10 @@ channels:
   - bioconda
   - nodefaults
 dependencies:
-  - python=3.10
+  - python=3.12
   - scanpy=1.11.5
-  - anndata=0.11.4
+  - anndata=0.12.19   # >= 0.12.3: concat_on_disk keeps var columns (merge_isoform_tissue)
+  - pynndescent=0.6.0 # 0.8 returns sparse arrays that scanpy 1.11's Scrublet neighbors can't read
   - celltypist=1.7.1
   - scikit-learn=1.7.2
   - scikit-image=0.25.2   # Scrublet's automatic doublet threshold

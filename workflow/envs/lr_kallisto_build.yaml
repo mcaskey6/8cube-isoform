@@ -1,0 +1,9 @@
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - cmake=3.31
+  - make
+  - cxx-compiler
+  - zlib
+  - curl

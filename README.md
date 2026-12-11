@@ -26,8 +26,8 @@ The barcode extraction steps follow the lr-kallisto example notebook in [pachter
 3. **Short-read splice junctions:** aligns the Illumina R1 (cDNA) reads with STAR to collect splice junctions.
 4. **Transcriptome:** aligns the oligo-dT nanopore cDNA to the genome and builds isoforms with FLAIR 3, using the STAR junctions and the lifted-over annotation.
 5. **Isoform QC and filtering:** [SQANTI3](https://github.com/ConesaLab/SQANTI3) classifies each FLAIR isoform against the annotation (full or incomplete match, novel combination of known splice sites, novel splice sites, intronic, intergenic, ...) and checks it for short-read junction support, internal priming and reverse-transcription artifacts. Its rules filter removes likely artifacts, and its rescue step adds back reference transcripts for genes whose isoforms were all filtered out, so their reads still have a target during quantification.
-6. **Quantification:** builds a k=63 kallisto index from the filtered, rescued isoforms and pseudoaligns each sample's reads with lr-kallisto (`kb count --long`). Barcodes with fewer than 100 UMIs (configurable) are dropped, and the rest are quantified per transcript (`kallisto quant-tcc`), giving a cell × isoform count matrix.
-7. **Short-read isoform quantification:** following [Booeshaghi *et al.*, *Nature* (2021)](https://doi.org/10.1038/s41586-021-03969-3), the short reads of the NextSeq library made from the same nuclei as the nanopore library (`010_13A`, set in `NEXT_LIBS`) are pseudoaligned to the same isoform transcriptome (`kb count -x SPLIT-SEQ --tcc`), so the long- and short-read matrices can be joined on cell barcode. Short reads are usually compatible with several isoforms, so isoform counts come only from equivalence classes that contain a single isoform; reads compatible with several isoforms aren't assigned.
+6. **Quantification:** builds a k=63 kallisto index from the filtered, rescued isoforms and pseudoaligns each sample's reads with lr-kallisto (`kb count --long`). Barcodes with fewer than 100 UMIs (configurable) are dropped, and the rest are quantified per transcript (`kallisto quant-tcc`), giving a cell × isoform count matrix. The same steps also run with a development version of lr-kallisto (the `lr-kallisto_update` branch of kallisto, built from source at the commit set in `LR_KALLISTO_COMMIT`), so the two versions can be compared.
+7. **Short-read isoform quantification:** following [Booeshaghi *et al.*, *Nature* (2021)](https://doi.org/10.1038/s41586-021-03969-3), the short reads of the NextSeq library made from the same nuclei as the nanopore library (`010_13A`, set in `NEXT_LIBS`) are pseudoaligned to the same isoform transcriptome (`kb count -x SPLIT-SEQ --tcc`), so the long- and short-read matrices can be joined on cell barcode. The NovaSeq sublibraries (other nuclei from the same mice and wells, with many more reads) are quantified the same way, one matrix per sublibrary from all of its runs and lanes. Short reads are usually compatible with several isoforms, so isoform counts come only from equivalence classes that contain a single isoform; reads compatible with several isoforms aren't assigned. For the NovaSeq sublibraries, the nuclei the lab annotated are then kept (matched on sublibrary and cell barcode), with the lab's cell annotations, and joined into one cell × isoform file per tissue.
 8. **Short-read gene counts:** for clustering and cell QC, the same NextSeq reads are also counted per gene against the lifted-over GENCODE annotation, including unspliced (intronic) reads, which make up much of the RNA in nuclei (`kb count --workflow=nac --sum=total`, the settings of the lab's 8-cube gene matrices).
 9. **Strain counts for multiplexed wells:** each round-1 well in columns 9–12 holds nuclei from two mice of different strains. The same NextSeq reads are pseudoaligned against [klue](https://github.com/pachterlab/klue) indexes of k-mers that differ between the two strains of a pair (one index per strain pair, built by the lab). This gives, per cell barcode, the number of UMIs specific to each strain. The output is counts only: strains aren't assigned to cells. Use the matrix for the pair that is in the cell's well.
 10. **Short-read cell calling and annotation:** from the gene counts of step 8, cells are called per library:
@@ -71,7 +71,9 @@ All cell barcodes in the workflow's outputs are the round-3, round-2 and round-1
 │   │                         #   counts_unfiltered/  all barcodes (equivalence classes)
 │   │                         #   counts_filtered/    barcodes above the UMI cutoff
 │   │                         #   quant/              cell x isoform matrix (matrix.abundance.mtx)
-│   ├── kallisto_short/       # short reads: k=31 index and, per NextSeq library:
+│   ├── lr_kallisto/          # long reads, development lr-kallisto: same layout as kallisto/
+│   ├── kallisto_short/       # short reads: k=31 index and, per NextSeq library or NovaSeq
+│   │                         #   sublibrary (<lib>/):
 │   │                         #   counts_unfiltered_modified/  all barcodes (equivalence classes)
 │   │                         #   isoforms/  barcode x isoform matrix from single-isoform
 │   │                         #              equivalence classes (all barcodes, no UMI cutoff)
@@ -79,9 +81,13 @@ All cell barcodes in the workflow's outputs are the round-3, round-2 and round-1
 │   │                         #   unspliced: counts_unfiltered_modified/cells_x_genes.total.mtx
 │   ├── strain_counts/        # per NextSeq library and strain pair (<lib>/<pair>/): barcode x
 │   │                         #   strain UMI counts (counts_unfiltered_modified/cells_x_genes.*)
-│   └── short_read_annotation/<lib>/  # <tissue>.h5ad: called cells, cleaned counts, strain and
-│                                     #   cell-type labels; qc/: knee, Scrublet, QC violin,
-│                                     #   contamination and alluvial plots, label proportions
+│   ├── short_read_annotation/<lib>/  # <tissue>.h5ad: called cells, cleaned counts, strain and
+│   │                                 #   cell-type labels; qc/: knee, Scrublet, QC violin,
+│   │                                 #   contamination, alluvial and label-confidence plots,
+│   │                                 #   label proportions
+│   └── isoform_annotated/    # {kidney,gastrocnemius}.h5ad: the lab's annotated NovaSeq nuclei
+│                             #   x isoform UMI counts (single-isoform classes), all sublibraries;
+│                             #   obs = the lab's cell annotations, var = gene and SQANTI3 class
 ├── logs/                     # one log per rule
 └── test/                     # small test dataset and launcher (not tracked)
 ```
@@ -107,12 +113,14 @@ The input location is set at the top of `workflow/Snakefile` (`RUN_DIR`), or at 
 ```
 <run_dir>/
 ├── nanopore/*.fastq.gz                 # one sample per file
-├── nova*/<lib>L001_R1_001.fastq.gz     # Illumina R1 (cDNA) reads used for junctions
+├── nova*/Sublibrary_<n>_S<m>_L<lane>_R{1,2}_001.fastq.gz
+│                                       # Illumina NovaSeq reads: R1 of lane 1 for junctions,
+│                                       #   all lanes for isoform quantification
 └── nextseq/<lib>_R{1,2}.fastq.gz       # Illumina reads of the nanopore library's nuclei, quantified
                                         #   per cell (only the libraries in NEXT_LIBS are used)
 ```
 
-Only lane 1 of the short reads is used, to keep the STAR runtime manageable.
+Only lane 1 of the NovaSeq reads is used for junctions, to keep the STAR runtime manageable.
 
 ### Run
 
@@ -131,7 +139,7 @@ Useful options:
 - `--config min_umis=N` sets the UMI cutoff for barcodes kept for long-read isoform quantification (default 100).
 - `--rerun-incomplete` resumes cleanly after an interruption.
 
-The full run takes a long time (about a day for one experiment; the reference steps alone take several hours the first time), so run it inside `tmux` or `screen` when working over SSH.
+The full run takes a long time (about a day for one experiment; the reference steps alone take several hours the first time).
 
 ### Resources
 

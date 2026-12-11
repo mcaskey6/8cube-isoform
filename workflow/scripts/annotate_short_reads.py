@@ -264,6 +264,52 @@ def plot_relabelling(obs: pd.DataFrame, title: str, path: Path):
     save(fig, path)
 
 
+def label_confidence(obs: pd.DataFrame, title: str, path: Path, min_cells: int = 30) -> pd.DataFrame:
+    """CellTypist probability of each cell's label before and after CellSweep, per cell type: stacked
+    bars of the fraction of cells with probability < 0.5, 0.5-0.9 and >= 0.9 (left bar: initial label,
+    right bar: final label; each probability belongs to the label the cell had at that stage).
+    Cell types with fewer than min_cells cells at either stage are left out. Returns a summary table."""
+    stages = {"initial": ("initial_label", "initial_prob"), "final": ("final_label", "final_prob")}
+    long = pd.concat([
+        pd.DataFrame({"cell type": obs[label].astype(str).to_numpy(), "prob": obs[prob].to_numpy(), "stage": stage})
+        for stage, (label, prob) in stages.items()
+    ])
+    sizes = long.groupby(["cell type", "stage"]).size().unstack(fill_value=0)
+    types = sizes.index[(sizes >= min_cells).all(axis=1)]
+    types = sizes.loc[types, "initial"].sort_values(ascending=False).index
+    long = long[long["cell type"].isin(types)]
+
+    bin_names = ["< 0.5", "0.5 - 0.9", ">= 0.9"]
+    bin_colors = ["#c8553d", "#f2c57c", "#2a6f97"]
+    long["bin"] = pd.cut(long["prob"], [0, 0.5, 0.9, 1.0001], labels=bin_names, right=False)
+    fractions = (long.groupby(["cell type", "stage"], observed=True)["bin"].value_counts(normalize=True)
+                 .unstack("bin").reindex(columns=bin_names, fill_value=0))
+
+    fig, ax = plt.subplots(figsize=(max(6, 0.75 * len(types)), 4.5))
+    x = np.arange(len(types))
+    for k, stage in enumerate(stages):
+        f = fractions.xs(stage, level="stage").reindex(types)
+        bottom = np.zeros(len(types))
+        for name, color in zip(bin_names, bin_colors):
+            ax.bar(x + (k - 0.5) * 0.4, f[name], width=0.38, bottom=bottom, color=color,
+                   edgecolor="white", linewidth=0.5, label=name if k == 0 else None)
+            bottom += f[name].to_numpy()
+    ax.set_xticks(x)
+    ax.set_xticklabels([SHORT_LABELS.get(t, t) for t in types], rotation=45, ha="right")
+    ax.set_ylabel("Fraction of cells")
+    ax.set_title(f"{title}: label probability per cell type (left bar: before CellSweep, right: after)")
+    ax.legend(title="probability", frameon=False, bbox_to_anchor=(1.01, 1), loc="upper left")
+    ax.spines[["top", "right"]].set_visible(False)
+    save(fig, path)
+
+    summary = long.groupby(["cell type", "stage"])["prob"].agg(
+        cells="size", median="median", below_0_5=lambda p: (p < 0.5).mean()).unstack("stage")
+    summary = summary.reindex(types).round(3)
+    summary = summary[[(stat, stage) for stat in ["cells", "median", "below_0_5"] for stage in stages]]
+    summary.columns = [f"{stat} {stage}" for stat, stage in summary.columns]
+    return summary
+
+
 # ---------- Main ----------
 
 def main(snakemake):
@@ -333,6 +379,8 @@ def main(snakemake):
             .to_csv(qc_dir / f"proportions_final_{tissue}.tsv", sep="\t")
         print(f"final label = initial label: {(clean.obs['final_label'] == clean.obs['initial_label']).mean():.1%}")
         plot_relabelling(clean.obs, f"{lib} {tissue}", qc_dir / f"alluvial_{tissue}.png")
+        label_confidence(clean.obs, f"{lib} {tissue}", qc_dir / f"label_confidence_{tissue}.png") \
+            .to_csv(qc_dir / f"label_confidence_{tissue}.tsv", sep="\t")
 
         clean.obs = clean.obs[KEEP_OBS]
         clean.write_h5ad(h5ad_path)
